@@ -1,0 +1,8 @@
+node_modules/
+dist/
+data/etag-cache.json
+.env
+.env.*
+!.env.example
+*.webm
+.DS_Store

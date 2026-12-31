@@ -1,0 +1,18 @@
+{
+  "name": "two-walls",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "벽 두 개 건너면: AI가 권한 Wi-Fi 7 공유기와 증폭기, 안방 철근콘크리트 벽 2개 뒤에서 몇 Mbps가 남는지 재고 확인하는 웹앱 (출처: GenRank.com)",
+  "license": "MIT",
+  "scripts": {
+    "fetch": "node scripts/fetch.mjs",
+    "build": "node scripts/build.mjs --prod",
+    "build:prod": "node scripts/build.mjs --prod",
+    "build:dev": "node scripts/build.mjs --dev",
+    "test": "node --test tests/app.test.mjs",
+    "check:keys": "node scripts/check-keys.mjs",
+    "licenses": "node -e \"console.log('0 runtime dependencies — MIT only')\"",
+    "phone-check": "node scripts/phone-check.mjs"
+  }
+}
