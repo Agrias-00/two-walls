@@ -258,3 +258,109 @@ export function diagnoseWalk({ livingMbps, livingRttMs, bedroomMbps, bedroomRttM
     nextStep: '굳이 고가 공유기로 바꿀 필요는 없으며, 기존 기준값을 저장해 두고 필요할 때 다시 재 보세요.',
   };
 }
+
+// Fuse real GenRank AI rankings with house-specific wall physics to show rank reversals.
+export function rankRoutersForHouse(routers = [], houseConfig = {}, perRouterAudit = {}) {
+  const evaluated = routers.map((r, idx) => {
+    const sim = simulateHouse({ ...houseConfig, routerSpec: r });
+    const audit = perRouterAudit[r.slug] || null;
+    const baseGenRank = r.genrankRank ?? (idx + 1);
+    const retention = sim.livingMbps > 0 ? sim.bedroomMbps / sim.livingMbps : 0;
+
+    // Fitness score rewards real bedroom throughput, low drop, domestic support, and mesh bypass
+    let fitness = sim.bedroomMbps * 1.2 + retention * 90;
+    if (r.kind === 'mesh' && r.meshNodes >= 2 && (houseConfig.walls ?? 2) >= 2) fitness += 35;
+    if (r.has6GHz && (houseConfig.walls ?? 2) <= 1 && (houseConfig.clientGen ?? 7) >= 6.5) fitness += 22;
+    if (sim.verdict.code === 'cap_100m') fitness -= 240;
+    if (sim.verdict.code === 'overseas') fitness -= 320;
+    if (sim.verdict.code === 'dead_zone') fitness -= 120;
+    if (sim.verdict.code === 'repeater_half') fitness -= 65;
+    if (sim.verdict.code === 'repeater_bad') fitness -= 140;
+    if (sim.verdict.code === 'wall_kills_6ghz') fitness -= 20;
+    // Gentle tie-breaker from GenRank rank order
+    fitness += Math.max(0, 30 - baseGenRank) * 0.15;
+
+    return {
+      slug: r.slug,
+      name: r.name,
+      genrankRank: baseGenRank,
+      genrankUrl: r.genrankUrl || `https://www.genrank.com/ko-kr/e/${encodeURIComponent(r.slug)}`,
+      sim,
+      audit,
+      fitness: Math.round(fitness * 10) / 10,
+      houseRank: 0,
+      rankShift: 0,
+    };
+  });
+
+  const sorted = [...evaluated].sort((a, b) => b.fitness - a.fitness || a.genrankRank - b.genrankRank);
+  sorted.forEach((entry, i) => {
+    entry.houseRank = i + 1;
+    entry.rankShift = entry.genrankRank - entry.houseRank; // + = 역전(상승), - = 추락(하락)
+  });
+
+  const bySlug = new Map(sorted.map(e => [e.slug, e]));
+  const biggestDrop = [...sorted]
+    .filter(e => e.genrankRank <= 12)
+    .sort((a, b) => a.rankShift - b.rankShift || a.sim.bedroomMbps - b.sim.bedroomMbps)[0] || sorted[sorted.length - 1] || null;
+  const biggestRise = [...sorted]
+    .filter(e => e.rankShift > 0 && e.sim.spec.krOfficial !== false)
+    .sort((a, b) => b.rankShift - a.rankShift || a.houseRank - b.houseRank)[0] || sorted[0] || null;
+  const topOmission = [...sorted]
+    .filter(e => e.audit && e.audit.mentions >= 10 && !e.sim.spec.has6GHz && e.sim.spec.wifiGen === 7)
+    .sort((a, b) => b.audit.no6GHzOmitted - a.audit.no6GHzOmitted || b.audit.mentions - a.audit.mentions)[0]
+    || [...sorted].sort((a, b) => (b.audit?.wallSilent || 0) - (a.audit?.wallSilent || 0))[0]
+    || null;
+
+  return {
+    ranked: sorted,
+    bySlug,
+    biggestDrop,
+    biggestRise,
+    topOmission,
+  };
+}
+
+// Day-6 return-window Before/After verdict using saved baseline vs post-install walk.
+export function compareReturnWindow({
+  beforeLivingMbps = 0,
+  beforeBedroomMbps = 0,
+  afterLivingMbps = 0,
+  afterBedroomMbps = 0,
+  routerName = '새 공유기',
+} = {}) {
+  const bBed = Math.max(0, Number(beforeBedroomMbps) || 0);
+  const aBed = Math.max(0, Number(afterBedroomMbps) || 0);
+  const aLiv = Math.max(0, Number(afterLivingMbps) || 0);
+  const gainMbps = Math.round(aBed - bBed);
+  const gainPct = bBed > 0 ? Math.round(((aBed - bBed) / bBed) * 100) : 0;
+
+  if (aLiv > 0 && aLiv <= 95) {
+    return {
+      code: 'check_line',
+      label: '단자함·회선 먼저 점검',
+      gainMbps,
+      gainPct,
+      summary: `거실부터 ${aLiv} Mbps에 막혀 있어 ${routerName} 성능 문제가 아니라 Cat.5 단자함·100M 회선 병목일 가능성이 큽니다.`,
+      action: '반품 전에 현관 단자함 스위치와 벽면 랜선(Cat.5e/6)을 확인하고 통신사 회선 점검을 요청하세요.',
+    };
+  }
+  if (aBed >= 110 || (bBed > 0 && aBed >= bBed * 2 && aBed >= 80)) {
+    return {
+      code: 'keep',
+      label: '유지 추천 (교체 효과 확실)',
+      gainMbps,
+      gainPct,
+      summary: `안방 속도가 ${bBed} Mbps → ${aBed} Mbps(${gainMbps >= 0 ? `+${gainMbps}` : gainMbps} Mbps, ${gainPct >= 0 ? `+${gainPct}` : gainPct}%)로 4K·화상 통화에 충분한 수준까지 올라왔습니다.`,
+      action: `${routerName}는 그대로 두고, 이 기록을 기준값으로 남겨 두세요.`,
+    };
+  }
+  return {
+    code: 'return_now',
+    label: '반품·메시 전환 권장',
+    gainMbps,
+    gainPct,
+    summary: `안방 속도가 ${bBed} Mbps → ${aBed} Mbps(${gainMbps >= 0 ? `+${gainMbps}` : gainMbps} Mbps, ${gainPct >= 0 ? `+${gainPct}` : gainPct}%)에 그쳐 벽 2개 감쇠를 넘지 못했습니다.`,
+    action: '7일 반품 마감 전에 단품 교체를 접고 2노드 메시(복도 중간 배치·유선 백홀)로 바꾸는 편이 낫습니다.',
+  };
+}

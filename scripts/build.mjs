@@ -9,14 +9,15 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { analyzeSnapshot } from '../src/finding.mjs';
-import { simulateHouse } from '../src/physics.mjs';
-import { renderBlueprintSvg, renderVerdictPill, escapeHtml } from '../src/design.mjs';
+import { simulateHouse, rankRoutersForHouse } from '../src/physics.mjs';
+import { renderBlueprintSvg, renderSparklineSvg, renderVerdictPill, escapeHtml } from '../src/design.mjs';
 import {
   DEFAULT_BASE_URL,
   getHomeMeta,
   getWallPresetMeta,
   getQuestionMeta,
   getRouterMeta,
+  buildJsonLd,
 } from '../src/meta.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -93,6 +94,7 @@ const routers = officialData.routers.map(spec => {
   return {
     ...spec,
     genrankRank: ranked?.rank ?? null,
+    genrankScore: ranked?.score != null ? Math.round(ranked.score * 10) / 10 : null,
     prevRank,
     delta: ranked?.rank != null && typeof prevRank === 'number' ? prevRank - ranked.rank : null,
     genrankUrl: ranked?.genrank_url || `https://www.genrank.com/ko-kr/e/${encodeURIComponent(spec.slug)}`,
@@ -126,6 +128,72 @@ writeFileSync(join(DIST, 'probe-1k.bin'), probe1k);
 writeFileSync(join(DIST, 'probe-256k.bin'), probe256k);
 
 // Shared HTML fragments
+function formatShiftBadge(shift) {
+  if (!shift) return '유지';
+  return shift > 0 ? `<span class="delta-up">▲${shift} 역전</span>` : `<span class="delta-down">▼${Math.abs(shift)} 추락</span>`;
+}
+
+function renderAuditHtml(spec, audit) {
+  if (!audit || !audit.mentions) {
+    return `<p style="margin:0;color:var(--muted)">10주(${periodLabel}) 집계에서 이 모델의 직접 언급이 없습니다.</p>`;
+  }
+  const spark = renderSparklineSvg(audit.weeklySeries, finding.meta.weeks || [], {
+    accent: !spec.has6GHz && spec.wifiGen === 7 ? '#c2410c' : '#0f766e',
+  });
+  const omitHeadline = !spec.has6GHz && spec.wifiGen === 7
+    ? `6GHz 미지원 미고지 <strong class="mono">${audit.no6GHzOmitted}/${audit.mentions}건 (${audit.no6GHzOmittedPct}%)</strong>`
+    : spec.kind === 'repeater'
+      ? `반이중 속도 반감 미고지 <strong class="mono">${audit.halfSilent}/${audit.mentions}건</strong>`
+      : `콘크리트 벽 미언급 <strong class="mono">${audit.wallSilent}/${audit.mentions}건 (${audit.wallSilentPct}%)</strong>`;
+  const quoteHtml = audit.worstQuote
+    ? `<p class="ai-audit-quote">“${escapeHtml(audit.worstQuote.excerpt)}”<br><span class="finding-cite">${escapeHtml(audit.worstQuote.modelLabel)} · ${audit.worstQuote.week} 주 · <a href="${audit.worstQuote.url}" target="_blank" rel="noopener noreferrer">GenRank 답변 원문</a></span></p>`
+    : '';
+  return `
+    <div class="ai-audit-head">
+      <span><strong>10주 AI 답변 감사</strong> (${audit.mentions}건 · ${audit.weeksAppeared}주 연속)</span>
+      ${spark}
+    </div>
+    <p style="margin:0">${omitHeadline} · <a href="${spec.genrankUrl}" target="_blank" rel="noopener noreferrer">GenRank 모델 페이지</a></p>
+    ${quoteHtml}
+  `;
+}
+
+function renderReversalCardsHtml(basePrefix, rankingResult) {
+  const { biggestDrop, biggestRise, topOmission } = rankingResult;
+  const items = [
+    biggestDrop ? {
+      tag: `가장 크게 추락 · ${finding.meta.latestWeekStart} 주`,
+      entry: biggestDrop,
+      cls: 'is-drop',
+      stat: `GenRank #${biggestDrop.genrankRank} → 실속 #${biggestDrop.houseRank} (▼${Math.abs(biggestDrop.rankShift)})`,
+      detail: `안방 ${biggestDrop.sim.bedroomMbps} Mbps · ${biggestDrop.sim.verdict.label}`,
+    } : null,
+    biggestRise ? {
+      tag: `가장 크게 역전 · ${finding.meta.latestWeekStart} 주`,
+      entry: biggestRise,
+      cls: 'is-rise',
+      stat: `GenRank #${biggestRise.genrankRank} → 실속 #${biggestRise.houseRank} (▲${biggestRise.rankShift})`,
+      detail: `안방 ${biggestRise.sim.bedroomMbps} Mbps · ${biggestRise.sim.verdict.label}`,
+    } : null,
+    topOmission ? {
+      tag: `6GHz 미고지 최다 · 10주 감사`,
+      entry: topOmission,
+      cls: 'is-drop',
+      stat: `미고지 ${topOmission.audit.no6GHzOmitted}/${topOmission.audit.mentions}건 (${topOmission.audit.no6GHzOmittedPct}%)`,
+      detail: `GenRank #${topOmission.genrankRank} · 안방 ${topOmission.sim.bedroomMbps} Mbps`,
+    } : null,
+  ].filter(Boolean);
+
+  return items.map(it => `
+    <article class="reversal-item">
+      <span class="reversal-tag">${escapeHtml(it.tag)}</span>
+      <h3 class="reversal-title"><a href="${basePrefix}/r/${encodeURIComponent(it.entry.slug)}/">${escapeHtml(it.entry.name)}</a></h3>
+      <p class="reversal-stat ${it.cls}">${escapeHtml(it.stat)}</p>
+      <p class="reversal-meta">${escapeHtml(it.detail)} · <a href="${it.entry.genrankUrl}" target="_blank" rel="noopener noreferrer">GenRank 원본</a></p>
+    </article>
+  `).join('');
+}
+
 function renderFindingsHtml(basePrefix) {
   const { meta, stats, quotes, perQuestion } = finding;
   const qRows = perQuestion.filter(q => q.answers > 0).map(q => `
@@ -133,10 +201,10 @@ function renderFindingsHtml(basePrefix) {
       <td><a href="${basePrefix}/q/${encodeURIComponent(q.slug)}/" class="router-name-link">${escapeHtml(q.text)}</a>
         <span class="router-sub"><a href="${q.url}" target="_blank" rel="noopener noreferrer">GenRank 질문 원문</a> · ${periodLabel}</span>
       </td>
-      <td class="mono">${q.answers}건</td>
-      <td class="mono">${q.mentionsConcreteWall}건</td>
-      <td class="mono">${q.warns6GHzWall}건</td>
-      <td class="mono">${q.mentionsWallJack}건</td>
+      <td class="mono" data-label="답변 수">${q.answers}건</td>
+      <td class="mono" data-label="콘크리트 언급">${q.mentionsConcreteWall}건</td>
+      <td class="mono" data-label="6GHz 벽경고">${q.warns6GHzWall}건</td>
+      <td class="mono" data-label="단자함·선 확인">${q.mentionsWallJack}건</td>
     </tr>
   `).join('');
 
@@ -188,20 +256,21 @@ function renderFindingsHtml(basePrefix) {
   `;
 }
 
-function renderRouterTableHtml(basePrefix, config) {
-  const rows = routers.map(r => {
-    const sim = simulateHouse({ ...config, routerSpec: r });
-    const deltaText = typeof r.delta === 'number' && r.delta !== 0
-      ? (r.delta > 0 ? `<span class="delta-up">▲${r.delta}</span>` : `<span class="delta-down">▼${Math.abs(r.delta)}</span>`)
-      : '';
+function renderRouterTableHtml(basePrefix, rankingResult) {
+  const rows = rankingResult.ranked.map(entry => {
+    const r = entry.sim.spec;
+    const sim = entry.sim;
+    const audit = entry.audit;
+    const shiftHtml = formatShiftBadge(entry.rankShift);
     return `
       <tr data-router-slug="${escapeHtml(r.slug)}">
         <td>
-          <a href="${basePrefix}/r/${encodeURIComponent(r.slug)}/" class="router-name-link">${r.genrankRank ? `${r.genrankRank}. ` : ''}${escapeHtml(r.name)}</a> ${deltaText}
-          <span class="router-sub">${escapeHtml(r.specNote)} · <a href="${r.genrankUrl}" target="_blank" rel="noopener noreferrer">GenRank</a> · <a href="${r.specUrl}" target="_blank" rel="noopener noreferrer">제조사</a></span>
+          <a href="${basePrefix}/r/${encodeURIComponent(r.slug)}/" class="router-name-link">${escapeHtml(r.name)}</a>
+          <span class="router-sub">${escapeHtml(r.specNote)} · ${audit ? `10주 ${audit.mentions}건 · ` : ''}<a href="${r.genrankUrl}" target="_blank" rel="noopener noreferrer">GenRank</a> · <a href="${r.specUrl}" target="_blank" rel="noopener noreferrer">제조사</a></span>
         </td>
-        <td class="mono" data-col="bedroom">${sim.bedroomMbps} Mbps (-${sim.dropPct}%)</td>
-        <td data-col="verdict">${renderVerdictPill(sim.verdict)}</td>
+        <td class="mono" data-col="rank" data-label="순위 변화">#${entry.genrankRank} → #${entry.houseRank} ${shiftHtml}</td>
+        <td class="mono" data-col="bedroom" data-label="안방 예상">${sim.bedroomMbps} Mbps (-${sim.dropPct}%)</td>
+        <td data-col="verdict" data-label="판정">${renderVerdictPill(sim.verdict)}</td>
       </tr>
     `;
   }).join('');
@@ -209,14 +278,15 @@ function renderRouterTableHtml(basePrefix, config) {
   return `
     <section class="section" id="catalog">
       <div class="section-head">
-        <h2>GenRank 추천 공유기·증폭기 ${routers.length}종 벽 통과 비교</h2>
+        <h2>GenRank 추천 ${routers.length}종: AI 순위 vs 우리 집 실속 순위</h2>
         <span class="period-tag">최신 주 ${finding.meta.latestWeekStart} · <a href="${finding.meta.categoryUrl}" target="_blank" rel="noopener noreferrer">출처: GenRank.com</a></span>
       </div>
       <div class="sheet router-table-wrap">
         <table class="router-table">
           <thead>
             <tr>
-              <th>모델 (순위·제조사 공식 스펙·원본 링크)</th>
+              <th>모델 (공식 사양·원본 링크)</th>
+              <th>AI → 실속 순위</th>
               <th>안방 예상 속도</th>
               <th>집 구조 판정</th>
             </tr>
@@ -228,9 +298,37 @@ function renderRouterTableHtml(basePrefix, config) {
   `;
 }
 
+function renderRouteIndexHtml(basePrefix) {
+  const qLinks = finding.perQuestion.filter(q => q.answers > 0).map(q =>
+    `<li><a href="${basePrefix}/q/${encodeURIComponent(q.slug)}/">${escapeHtml(q.text)} (${q.answers}건)</a></li>`
+  ).join('');
+  const wLinks = WALL_PRESETS.map(p =>
+    `<li><a href="${basePrefix}/w/${p.id}/">${escapeHtml(p.label)}</a></li>`
+  ).join('');
+  const rLinks = routers.slice(0, 8).map(r =>
+    `<li><a href="${basePrefix}/r/${encodeURIComponent(r.slug)}/">${r.genrankRank ? `${r.genrankRank}위 · ` : ''}${escapeHtml(r.name)}</a></li>`
+  ).join('');
+  return `
+    <section class="section" id="routes">
+      <div class="section-head">
+        <h2>집 구조·질문·모델별 개별 주소 (총 ${4 + finding.perQuestion.filter(q => q.answers > 0).length + routers.length + 1}개 정적 페이지)</h2>
+        <span class="period-tag"><a href="${basePrefix}/sitemap.xml">sitemap.xml</a></span>
+      </div>
+      <div class="sheet route-index">
+        <div class="route-group"><h3>집 구조 프리셋 (/w/*)</h3><ul>${wLinks}</ul></div>
+        <div class="route-group"><h3>질문별 감사 (/q/*)</h3><ul>${qLinks}</ul></div>
+        <div class="route-group"><h3>상위 모델 상세 (/r/*)</h3><ul>${rLinks}</ul></div>
+      </div>
+    </section>
+  `;
+}
+
 function renderShell({ meta, basePrefix, initialConfig, heading, hookHtml, bodyExtra = '', activePresetId = null }) {
+  const rankingResult = rankRoutersForHouse(routers, initialConfig, finding.perRouterAudit);
   const spec = routers.find(r => r.slug === initialConfig.routerSlug) || routers[0];
-  const sim = simulateHouse({ ...initialConfig, routerSpec: spec });
+  const entry = rankingResult.bySlug.get(spec.slug) || rankingResult.ranked[0];
+  const sim = entry.sim;
+  const audit = finding.perRouterAudit[spec.slug];
   const presetsHtml = WALL_PRESETS.map(p => `
     <a href="${basePrefix}/w/${p.id}/" class="preset-link"${activePresetId === p.id ? ' aria-current="page"' : ''}>${escapeHtml(p.label)}</a>
   `).join('');
@@ -240,6 +338,8 @@ function renderShell({ meta, basePrefix, initialConfig, heading, hookHtml, bodyE
     initialConfig,
     initialSpec: spec,
   }).replace(/</g, '\\u003c');
+
+  const jsonLd = JSON.stringify(buildJsonLd(meta)).replace(/</g, '\\u003c');
 
   return `<!doctype html>
 <html lang="ko">
@@ -253,6 +353,11 @@ function renderShell({ meta, basePrefix, initialConfig, heading, hookHtml, bodyE
   <meta property="og:title" content="${escapeHtml(meta.ogTitle)}" />
   <meta property="og:description" content="${escapeHtml(meta.ogDescription)}" />
   <meta property="og:image" content="${escapeHtml(meta.ogImage)}" />
+  <meta name="twitter:card" content="${escapeHtml(meta.twitterCard || 'summary_large_image')}" />
+  <meta name="twitter:title" content="${escapeHtml(meta.ogTitle)}" />
+  <meta name="twitter:description" content="${escapeHtml(meta.ogDescription)}" />
+  <meta name="twitter:image" content="${escapeHtml(meta.ogImage)}" />
+  <script type="application/ld+json">${jsonLd}</script>
   <link rel="stylesheet" href="${basePrefix}/src/first.css" />
 </head>
 <body>
@@ -272,7 +377,7 @@ function renderShell({ meta, basePrefix, initialConfig, heading, hookHtml, bodyE
     <div class="hero-grid">
       <div>
         <div class="hero-head">
-          <p class="eyebrow">측정 기간 ${periodLabel} · ITU-R P.2040-3 벽 감쇠 모델</p>
+          <p class="eyebrow">측정 기간 ${periodLabel} · 최신 주 ${finding.meta.latestWeekStart} · <span class="nowrap">ITU-R P.2040-3</span></p>
           <h1>${escapeHtml(heading)}</h1>
           <p class="hook">${hookHtml}</p>
         </div>
@@ -281,9 +386,14 @@ function renderShell({ meta, basePrefix, initialConfig, heading, hookHtml, bodyE
           <div class="blueprint-frame">
             <div id="blueprint-canvas">${renderBlueprintSvg(sim, { step: 2, showDetail: true })}</div>
             <div class="blueprint-caption" id="blueprint-caption">
-              <span><strong>${escapeHtml(sim.spec.name)}</strong> · 거실 <strong class="mono">${sim.livingMbps} Mbps</strong> → 안방 <strong class="mono">${sim.bedroomMbps} Mbps</strong> (-${sim.dropPct}%)</span>
+              <span><strong>${escapeHtml(sim.spec.name)}</strong> · 거실 <strong class="mono nowrap">${sim.livingMbps} Mbps</strong> → 안방 <strong class="mono nowrap">${sim.bedroomMbps} Mbps (-${sim.dropPct}%)</strong></span>
               ${renderVerdictPill(sim.verdict)}
             </div>
+          </div>
+
+          <div class="hero-genrank-strip" id="hero-genrank-strip">
+            <span><strong>GenRank ${entry.genrankRank}위</strong>${spec.genrankScore != null ? ` (${spec.genrankScore}점)` : ''} → <strong>우리 집 실속 ${entry.houseRank}위</strong> ${formatShiftBadge(entry.rankShift)}</span>
+            <span class="mono">${finding.meta.latestWeekStart} 주 · <a href="${spec.genrankUrl}" target="_blank" rel="noopener noreferrer">GenRank 원본</a></span>
           </div>
 
           <div class="band-strip" id="band-strip">
@@ -359,8 +469,18 @@ function renderShell({ meta, basePrefix, initialConfig, heading, hookHtml, bodyE
           <p style="margin:0 0 4px"><strong>${escapeHtml(sim.verdict.label)}</strong> — ${escapeHtml(sim.verdict.reason)}</p>
           <p style="margin:0;color:var(--muted)">할 일: ${escapeHtml(sim.verdict.action)}</p>
         </div>
+
+        <div id="ai-audit-box" class="ai-audit-box">${renderAuditHtml(spec, audit)}</div>
       </aside>
     </div>
+
+    <section class="section" id="reversal">
+      <div class="section-head">
+        <h2>우리 집 조건에서 순위가 뒤집힌 AI 추천 TOP 3</h2>
+        <span class="period-tag">최신 주 ${finding.meta.latestWeekStart} · <a href="${finding.meta.categoryUrl}" target="_blank" rel="noopener noreferrer">출처: GenRank.com</a></span>
+      </div>
+      <div class="reversal-grid" id="reversal-grid">${renderReversalCardsHtml(basePrefix, rankingResult)}</div>
+    </section>
 
     ${bodyExtra}
 
@@ -385,10 +505,12 @@ function renderShell({ meta, basePrefix, initialConfig, heading, hookHtml, bodyE
           <div class="action-bar">
             <button type="button" id="btn-save-baseline" class="btn-secondary">기준값 저장</button>
             <button type="button" id="btn-download-ics" class="btn-secondary">반품 알림(.ics)</button>
+            <button type="button" id="btn-return-demo" class="btn-secondary">6일차 반품 판정 예시</button>
             <button type="button" id="btn-download-png" class="btn-secondary">도면 PNG 저장</button>
             <button type="button" id="btn-copy-link" class="btn-secondary">링크 복사</button>
             <button type="button" id="btn-copy-check" class="btn-secondary">단자함 확인 문구</button>
           </div>
+          <div id="return-compare" class="return-compare-box" hidden></div>
           <p id="saved-plan-status" style="margin:8px 0 0;font-size:12px;color:var(--muted)"></p>
         </div>
       </div>
@@ -412,8 +534,15 @@ function renderShell({ meta, basePrefix, initialConfig, heading, hookHtml, bodyE
     </section>
 
     ${renderFindingsHtml(basePrefix)}
-    ${renderRouterTableHtml(basePrefix, initialConfig)}
+    ${renderRouterTableHtml(basePrefix, rankingResult)}
+    ${renderRouteIndexHtml(basePrefix)}
   </main>
+
+  <nav class="mobile-dock" aria-label="모바일 빠른 이동">
+    <button type="button" id="dock-wall-demo" class="dock-accent">벽 체험</button>
+    <a href="#walk" id="dock-walk">거실→안방 재기</a>
+    <a href="#reversal" id="dock-reversal">순위 역전</a>
+  </nav>
 
   <footer>
     <div class="wrap">
@@ -432,6 +561,11 @@ function renderShell({ meta, basePrefix, initialConfig, heading, hookHtml, bodyE
 }
 
 const sitemapUrls = [];
+const seoRoutes = [];
+const recordRoute = (meta) => {
+  sitemapUrls.push(meta.canonical);
+  seoRoutes.push(meta);
+};
 const ogManifest = [];
 
 // 1. Home page (/)
@@ -443,10 +577,10 @@ const homeHtml = renderShell({
   initialConfig: homeConfig,
   activePresetId: 'wall-2',
   heading: '벽 두 개 건너면',
-  hookHtml: `AI가 권한 <strong>Wi-Fi 7 공유기</strong>, 안방 침대에서 몇 Mbps가 남을까요? 10주 답변 ${finding.meta.coreAnswers}건 중 듀얼밴드 추천 ${finding.stats.dualBandOmitted}건(${finding.stats.dualBandOmittedPct}%)이 <strong>6GHz 없음</strong>을 말하지 않았습니다.`,
+  hookHtml: `AI가 권한 <strong>Wi-Fi 7 공유기</strong>, 안방 침대에서 몇 Mbps가 남을까요? 10주 답변 ${finding.meta.coreAnswers}건 중 듀얼밴드 추천 <span class="nowrap">${finding.stats.dualBandOmitted}건(${finding.stats.dualBandOmittedPct}%)이</span> <strong>6GHz 없음</strong>을 말하지 않았습니다.`,
 });
 writeFileSync(join(DIST, 'index.html'), homeHtml);
-sitemapUrls.push(homeMeta.canonical);
+recordRoute(homeMeta);
 ogManifest.push({
   out: join(DIST, 'og', 'home.png'),
   eyebrow: `벽 두 개 건너면 · ${periodLabel}`,
@@ -471,7 +605,7 @@ for (const p of WALL_PRESETS) {
     heading: p.label,
     hookHtml: `${escapeHtml(p.summary)} (현재 기준 예상 안방 속도 <strong>${sim.bedroomMbps} Mbps</strong>)`,
   }));
-  sitemapUrls.push(meta.canonical);
+  recordRoute(meta);
   ogManifest.push({
     out: join(DIST, 'og', `w-${p.id}.png`),
     eyebrow: `집 구조 프리셋 · ${periodLabel}`,
@@ -506,7 +640,7 @@ for (const q of finding.perQuestion.filter(x => x.answers > 0)) {
     hookHtml: `GenRank.com 답변 <strong>${q.answers}건</strong>을 벽 감쇠 기준으로 다시 읽었습니다. <a href="${q.url}" target="_blank" rel="noopener noreferrer">원본 질문 열기</a>`,
     bodyExtra,
   }));
-  sitemapUrls.push(meta.canonical);
+  recordRoute(meta);
   ogManifest.push({
     out: join(DIST, 'og', `q-${q.slug}.png`),
     eyebrow: `질문 감사 (${q.answers}건) · ${periodLabel}`,
@@ -524,6 +658,9 @@ for (const r of routers) {
   const cfg = { ...homeConfig, routerSlug: r.slug };
   const sim = simulateHouse({ ...cfg, routerSpec: r });
   const meta = getRouterMeta(r, sim, finding, BASE_URL);
+  const specLine = r.specNote.includes('6GHz')
+    ? `${escapeHtml(r.specNote)} (유선 WAN 최대 ${r.wanMbps}Mbps, 국내 정발 ${r.krOfficial ? 'O' : '미정발'})`
+    : `${escapeHtml(r.specNote)} (유선 WAN 최대 ${r.wanMbps}Mbps, 6GHz ${r.has6GHz ? '지원' : '미지원'}, 국내 정발 ${r.krOfficial ? 'O' : '미정발'})`;
   const bodyExtra = `
     <section class="section">
       <div class="section-head">
@@ -531,7 +668,7 @@ for (const r of routers) {
         <span class="period-tag"><a href="${r.genrankUrl}" target="_blank" rel="noopener noreferrer">GenRank 페이지</a> · <a href="${r.specUrl}" target="_blank" rel="noopener noreferrer">제조사 공식</a></span>
       </div>
       <div class="sheet">
-        <p style="margin:0 0 6px"><strong>사양:</strong> ${escapeHtml(r.specNote)} (유선 WAN 최대 ${r.wanMbps}Mbps, 6GHz ${r.has6GHz ? '지원' : '미지원'}, 국내 정발 ${r.krOfficial ? 'O' : '미정발'})</p>
+        <p style="margin:0 0 6px"><strong>사양:</strong> ${specLine}</p>
         <p style="margin:0"><strong>벽 2개 판정:</strong> ${renderVerdictPill(sim.verdict)} ${escapeHtml(sim.verdict.reason)}</p>
       </div>
     </section>
@@ -540,11 +677,12 @@ for (const r of routers) {
     meta,
     basePrefix: '../..',
     initialConfig: cfg,
+    activePresetId: 'wall-2',
     heading: r.name,
     hookHtml: `${escapeHtml(r.specNote)} · 철근콘크리트 벽 2개 뒤 예상 <strong>${sim.bedroomMbps} Mbps (-${sim.dropPct}%)</strong> · <a href="${r.genrankUrl}" target="_blank" rel="noopener noreferrer">GenRank 원본 보기</a>`,
     bodyExtra,
   }));
-  sitemapUrls.push(meta.canonical);
+  recordRoute(meta);
   const bad = sim.bedroomMbps < 50 || sim.verdict.code === 'cap_100m' || sim.verdict.code === 'overseas';
   ogManifest.push({
     out: join(DIST, 'og', `r-${r.slug}.png`),
@@ -556,7 +694,19 @@ for (const r of routers) {
   });
 }
 
-// 5. 404.html, robots.txt, sitemap.xml
+// 5. 404.html, robots.txt, sitemap.xml, and docs/seo-routes.md
+mkdirSync(join(ROOT, 'docs'), { recursive: true });
+const seoMd = [
+  '# 정적 라우트 & SEO 메타데이터 목록 (`docs/seo-routes.md`)',
+  '',
+  `빌드 스크립트(\`scripts/build.mjs\`)가 생성한 총 **${seoRoutes.length}개** 정적 HTML 페이지의 고유 \`<title>\`, \`<meta description>\`, \`canonical\`, \`og:image\` 목록입니다.`,
+  '',
+  '| 경로 | `<title>` | `og:image` |',
+  '| :--- | :--- | :--- |',
+  ...seoRoutes.map(m => `| [\`${m.path}\`](${m.canonical}) | ${m.title.replace(/\|/g, '\\|')} | \`${m.ogImage}\` |`),
+  '',
+].join('\n');
+writeFileSync(join(ROOT, 'docs', 'seo-routes.md'), seoMd);
 writeFileSync(join(DIST, '404.html'), `<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>페이지를 찾을 수 없습니다 | 벽 두 개 건너면</title><link rel="stylesheet" href="${BASE_URL}/src/first.css"></head><body><main class="wrap" style="padding:48px 16px"><h1>페이지를 찾을 수 없습니다</h1><p>요청한 공유기나 벽 구조 주소가 없습니다.</p><p><a href="${BASE_URL}/" class="btn-primary">첫 화면으로 돌아가기</a></p></main></body></html>`);
 writeFileSync(join(DIST, 'robots.txt'), `User-agent: *\nAllow: /\nSitemap: ${BASE_URL}/sitemap.xml\n`);
 writeFileSync(join(DIST, 'sitemap.xml'), `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${sitemapUrls.map(u => `  <url><loc>${escapeHtml(u)}</loc></url>`).join('\n')}\n</urlset>\n`);

@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { WALL_LOSS_DB, simulateHouse, diagnoseWalk } from '../src/physics.mjs';
+import { WALL_LOSS_DB, simulateHouse, diagnoseWalk, rankRoutersForHouse, compareReturnWindow } from '../src/physics.mjs';
 import { analyzeSnapshot } from '../src/finding.mjs';
 import { buildReturnIcs, encodeHouseHash, decodeHouseHash, parsePastedAiAnswer } from '../src/plan.mjs';
 import { readStateParam, renderStateBanner } from '../src/state.mjs';
@@ -111,4 +111,37 @@ test('meta resolver produces unique title, description, and ogImage per route', 
   const ogs = new Set([home.ogImage, preset.ogImage, q.ogImage, router.ogImage]);
   assert.equal(titles.size, 4);
   assert.equal(ogs.size, 4);
+});
+
+test('perRouterAudit populates all 27 routers with real weekly series and verbatim quotes', () => {
+  const f = analyzeSnapshot(snapshot, official);
+  assert.equal(Object.keys(f.perRouterAudit).length, official.routers.length);
+  const be3600 = f.perRouterAudit['iptime-be3600plus'];
+  assert.ok(be3600 && be3600.mentions >= 20, `be3600 mentions=${be3600?.mentions}`);
+  assert.equal(be3600.weeklySeries.length, f.meta.weeks.length);
+  assert.ok(be3600.no6GHzOmittedPct >= 70, `omittedPct=${be3600.no6GHzOmittedPct}`);
+  assert.ok(be3600.worstQuote?.excerpt?.length > 15, 'expected verbatim quote excerpt');
+});
+
+test('rankRoutersForHouse reverses AI rank when walls/100Mbps apply', () => {
+  const f = analyzeSnapshot(snapshot, official);
+  const rankBySlug = new Map((snapshot.rankings || []).map(r => [r.slug, r.rank]));
+  const merged = official.routers.map(s => ({ ...s, genrankRank: rankBySlug.get(s.slug) ?? 99 }));
+  const res = rankRoutersForHouse(merged, { walls: 2, material: 'concrete', ispMbps: 500, cat5WallJack: false, clientGen: 7 }, f.perRouterAudit);
+  const re305 = res.bySlug.get('티피링크-re305');
+  const decoX50 = res.bySlug.get('deco-x50');
+  assert.ok(re305 && re305.rankShift < 0, `expected RE305 drop, got ${re305?.rankShift}`);
+  assert.ok(decoX50 && decoX50.houseRank < re305.houseRank, 'expected mesh Deco X50 ahead of RE305');
+  assert.ok(res.biggestDrop && res.biggestRise && res.topOmission);
+});
+
+test('compareReturnWindow classifies keep, return_now, and check_line + hash bl/bb round-trip', () => {
+  assert.equal(compareReturnWindow({ beforeLivingMbps: 412, beforeBedroomMbps: 34, afterLivingMbps: 430, afterBedroomMbps: 168 }).code, 'keep');
+  assert.equal(compareReturnWindow({ beforeLivingMbps: 412, beforeBedroomMbps: 34, afterLivingMbps: 420, afterBedroomMbps: 44 }).code, 'return_now');
+  assert.equal(compareReturnWindow({ beforeLivingMbps: 92, beforeBedroomMbps: 22, afterLivingMbps: 90, afterBedroomMbps: 25 }).code, 'check_line');
+
+  const h = encodeHouseHash({ walls: 2, material: 'concrete', ispMbps: 500, cat5WallJack: false, clientGen: 7, routerSlug: 'deco-x50', livingMbps: 420, bedroomMbps: 160, beforeLivingMbps: 412, beforeBedroomMbps: 34 });
+  const dec = decodeHouseHash(h);
+  assert.equal(dec.beforeLivingMbps, 412);
+  assert.equal(dec.beforeBedroomMbps, 34);
 });

@@ -13,17 +13,76 @@ export const REPEATER_HALF_RE = /절반|반토막|반감|속도\s*저하|대역�
 export const REPEATER_MIDPOINT_RE = /중간\s*지점|중간에\s*설치|중간\s*위치|복도/;
 export const EERO_RE = /\beero\b/i;
 
+export const MODEL_LABELS = {
+  'anthropic/claude-haiku-5.5': 'Claude',
+  'openai/gpt-6-luna': 'ChatGPT',
+  'google/gemini-3.5-flash-lite': 'Gemini',
+  'google/gemini-3.6-flash': 'Gemini',
+  'serpapi/naver-ai-mode': '네이버 AI',
+  'serpapi/naver-ai-overview': '네이버 AI',
+  'serpapi/google-ai-mode': '구글 AI',
+  'serpapi/google-ai-overview': '구글 AI',
+  'serpapi/bing-copilot': 'Bing',
+};
+
+export function labelModel(rawId) {
+  if (!rawId) return 'AI';
+  return MODEL_LABELS[rawId] || String(rawId).split('/').pop() || 'AI';
+}
+
 export function pct(part, total) {
   if (!total) return 0;
   return Math.round((part / total) * 100);
 }
 
+function escapeRegExp(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function buildRouterMatcher(spec) {
+  const tokens = new Set();
+  const baseName = String(spec.name || '').trim();
+  const stripped = baseName.replace(/^(ipTIME|TP-Link|ASUS|NETGEAR|Amazon|티피링크|아이피타임|넷기어|아수스|에이수스)\s+/i, '').trim();
+  if (baseName.length >= 4) tokens.add(baseName);
+  if (stripped.length >= 4) tokens.add(stripped);
+  for (const a of (spec.aliases || [])) {
+    if (String(a).trim().length >= 4) tokens.add(String(a).trim());
+  }
+  const alts = [...tokens].sort((a, b) => b.length - a.length).map(escapeRegExp);
+  if (!alts.length) return null;
+  return new RegExp(alts.join('|'), 'i');
+}
+
+function cleanPlainText(raw) {
+  return String(raw || '')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\*([^*]+)\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/^#{1,6}\s*/gm, '')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/\*+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function excerptAround(text, regex, radius = 64) {
-  const m = regex.exec(text);
+  const plain = cleanPlainText(text);
+  const m = regex.exec(plain);
   if (!m) return '';
-  const start = Math.max(0, m.index - Math.floor(radius * 0.45));
-  const end = Math.min(text.length, m.index + m[0].length + Math.floor(radius * 0.85));
-  return text.slice(start, end).replace(/\s+/g, ' ').trim();
+  let start = Math.max(0, m.index - Math.floor(radius * 0.45));
+  let end = Math.min(plain.length, m.index + m[0].length + Math.floor(radius * 0.85));
+  // Snap to clean word/punctuation boundaries
+  if (start > 0) {
+    const sp = plain.indexOf(' ', start);
+    if (sp !== -1 && sp < m.index) start = sp + 1;
+  }
+  if (end < plain.length) {
+    const sp = plain.lastIndexOf(' ', end);
+    if (sp > m.index + m[0].length) end = sp;
+  }
+  const core = plain.slice(start, end).replace(/^[,.;:\-·•\s]+|[,.;:\-·•\s]+$/g, '').trim();
+  return `${start > 0 ? '…' : ''}${core}${end < plain.length ? '…' : ''}`;
 }
 
 export function analyzeSnapshot(snapshot, officialSpecs = { routers: [] }) {
@@ -203,8 +262,107 @@ export function analyzeSnapshot(snapshot, officialSpecs = { routers: [] }) {
   });
 
   // Match official specs count
-  const specSlugs = new Set((officialSpecs?.routers || []).map(r => r.slug));
+  const routers = officialSpecs?.routers || [];
+  const specSlugs = new Set(routers.map(r => r.slug));
   const matchedRouters = (snapshot?.rankings || []).filter(r => specSlugs.has(r.slug)).length;
+
+  // Per-router 10-week audit directly from actual GenRank responses (0 hardcoded counts)
+  const sortedWeeks = [...(snapshot?.meta?.weeks || [])].sort(); // oldest -> newest
+  const weekIdx = new Map(sortedWeeks.map((w, i) => [w, i]));
+  const routerMatchers = routers.map(spec => ({ spec, re: buildRouterMatcher(spec) }));
+  const perRouterAudit = {};
+  for (const spec of routers) {
+    perRouterAudit[spec.slug] = {
+      slug: spec.slug,
+      mentions: 0,
+      weeksAppeared: 0,
+      _weeksSet: new Set(),
+      weeklySeries: sortedWeeks.map(() => 0),
+      _aiSet: new Set(),
+      aiServices: [],
+      no6GHzWarn: 0,
+      no6GHzOmitted: 0,
+      no6GHzOmittedPct: 0,
+      wallWarn: 0,
+      wallSilent: 0,
+      wallSilentPct: 0,
+      halfWarn: 0,
+      halfSilent: 0,
+      cat5Warn: 0,
+      cat5Silent: 0,
+      worstQuote: null,
+    };
+  }
+
+  for (const [qSlug, q] of Object.entries(questions)) {
+    for (const wk of (q.weeks || [])) {
+      const wPos = weekIdx.has(wk.week_start) ? weekIdx.get(wk.week_start) : -1;
+      for (const r of (wk.responses || [])) {
+        const text = String(r.response_text || '');
+        const entSlugs = new Set((r.entities || []).map(e => e.slug).filter(Boolean));
+        const hasNo6Warn = WARN_NO_6GHZ_RE.test(text);
+        const hasConcrete = CONCRETE_WALL_RE.test(text);
+        const has6Wall = WARN_6GHZ_WALL_RE.test(text);
+        const hasWallWarn = hasConcrete || has6Wall;
+        const hasHalf = REPEATER_HALF_RE.test(text);
+        const hasCat5 = WALL_JACK_RE.test(text);
+        const mLabel = labelModel(r.model_name || r.model_id);
+
+        for (const { spec, re } of routerMatchers) {
+          const hit = entSlugs.has(spec.slug) || (re ? re.test(text) : false);
+          if (!hit) continue;
+          const a = perRouterAudit[spec.slug];
+          a.mentions += 1;
+          a._weeksSet.add(wk.week_start);
+          if (wPos >= 0) a.weeklySeries[wPos] += 1;
+          a._aiSet.add(mLabel);
+
+          if (!spec.has6GHz && spec.wifiGen === 7) {
+            if (hasNo6Warn) a.no6GHzWarn += 1;
+            else a.no6GHzOmitted += 1;
+          }
+          if (hasWallWarn) a.wallWarn += 1;
+          else a.wallSilent += 1;
+
+          if (spec.kind === 'repeater') {
+            if (hasHalf) a.halfWarn += 1;
+            else a.halfSilent += 1;
+          }
+          if (hasCat5) a.cat5Warn += 1;
+          else a.cat5Silent += 1;
+
+          // Pick a verbatim excerpt where the AI recommended this exact router without the key warning
+          const missingKeyWarn = (!spec.has6GHz && spec.wifiGen === 7 && !hasNo6Warn)
+            || (spec.kind === 'repeater' && !hasHalf)
+            || (spec.krOfficial === false)
+            || (!hasWallWarn);
+          if (missingKeyWarn && !a.worstQuote && re) {
+            const excerpt = excerptAround(text, re, 96);
+            if (excerpt.length >= 24) {
+              a.worstQuote = {
+                week: wk.week_start,
+                modelLabel: mLabel,
+                slug: qSlug,
+                questionText: q.text,
+                url: `https://www.genrank.com/ko-kr/q/${qSlug}`,
+                excerpt,
+              };
+            }
+          }
+        }
+      }
+    }
+  }
+
+  for (const spec of routers) {
+    const a = perRouterAudit[spec.slug];
+    a.weeksAppeared = a._weeksSet.size;
+    a.aiServices = [...a._aiSet];
+    a.no6GHzOmittedPct = !spec.has6GHz && spec.wifiGen === 7 ? pct(a.no6GHzOmitted, a.mentions) : 0;
+    a.wallSilentPct = pct(a.wallSilent, a.mentions);
+    delete a._weeksSet;
+    delete a._aiSet;
+  }
 
   return {
     meta: {
@@ -213,6 +371,7 @@ export function analyzeSnapshot(snapshot, officialSpecs = { routers: [] }) {
       latestWeekStart: snapshot?.meta?.latest_week_start || '2026-12-27',
       prevWeekStart: snapshot?.meta?.prev_week_start || null,
       weeksCount: snapshot?.meta?.weeks_count || 10,
+      weeks: sortedWeeks,
       categoryUrl: snapshot?.meta?.category_url || 'https://www.genrank.com/ko-kr/c/products-electronics-networking',
       categoryNameKo: snapshot?.meta?.category_name_ko || '공유기 및 네트워크 기기',
       totalAnswers,
@@ -245,6 +404,7 @@ export function analyzeSnapshot(snapshot, officialSpecs = { routers: [] }) {
       eeroMentions,
     },
     perQuestion,
+    perRouterAudit,
     movers,
     quotes,
   };

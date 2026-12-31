@@ -27,7 +27,7 @@ export function savePlan(plan) {
   }
 }
 
-export function encodeHouseHash({ walls, material, ispMbps, cat5WallJack, clientGen, routerSlug, livingMbps, bedroomMbps }) {
+export function encodeHouseHash({ walls, material, ispMbps, cat5WallJack, clientGen, routerSlug, livingMbps, bedroomMbps, beforeLivingMbps, beforeBedroomMbps }) {
   const p = new URLSearchParams();
   p.set('w', String(walls));
   p.set('mat', material);
@@ -37,6 +37,8 @@ export function encodeHouseHash({ walls, material, ispMbps, cat5WallJack, client
   if (routerSlug) p.set('m', routerSlug);
   if (livingMbps != null) p.set('a', String(livingMbps));
   if (bedroomMbps != null) p.set('b', String(bedroomMbps));
+  if (beforeLivingMbps != null) p.set('bl', String(beforeLivingMbps));
+  if (beforeBedroomMbps != null) p.set('bb', String(beforeBedroomMbps));
   return `#${p.toString()}`;
 }
 
@@ -53,6 +55,8 @@ export function decodeHouseHash(hash = '') {
   if (p.has('m')) out.routerSlug = p.get('m');
   if (p.has('a')) out.livingMbps = Number(p.get('a')) || null;
   if (p.has('b')) out.bedroomMbps = Number(p.get('b')) || null;
+  if (p.has('bl')) out.beforeLivingMbps = Number(p.get('bl')) || null;
+  if (p.has('bb')) out.beforeBedroomMbps = Number(p.get('bb')) || null;
   return out;
 }
 
@@ -129,7 +133,7 @@ export function buildInstallCheckText({ routerName, walls, materialLabel, ispMbp
   ].join('\n');
 }
 
-export function renderBlueprintCardPng(sim, periodText = '2026-10-25 ~ 2027-01-02') {
+export function renderBlueprintCardPng(sim, periodText = '2026-10-25 ~ 2027-01-02', { rankEntry = null, audit = null } = {}) {
   const canvas = document.createElement('canvas');
   canvas.width = 960;
   canvas.height = 600;
@@ -150,9 +154,12 @@ export function renderBlueprintCardPng(sim, periodText = '2026-10-25 ~ 2027-01-0
   ctx.font = 'bold 34px Pretendard, sans-serif';
   ctx.fillText('벽 두 개 건너면 — 우리 집 Wi-Fi 진단표', 56, 76);
 
-  ctx.fillStyle = '#59626b';
+  ctx.fillStyle = '#434b54';
   ctx.font = '20px Pretendard, sans-serif';
-  ctx.fillText(`${sim.spec.name} · ${sim.materialLabel} 벽 ${sim.walls}개 · ${sim.ispMbps}Mbps`, 56, 114);
+  const rankTag = rankEntry
+    ? ` · GenRank #${rankEntry.genrankRank} → 우리 집 #${rankEntry.houseRank}`
+    : '';
+  ctx.fillText(`${sim.spec.name} · ${sim.materialLabel} 벽 ${sim.walls}개 · ${sim.ispMbps}Mbps${rankTag}`, 56, 114);
 
   // Floorplan bar
   ctx.fillStyle = '#fffdf8';
@@ -177,7 +184,7 @@ export function renderBlueprintCardPng(sim, periodText = '2026-10-25 ~ 2027-01-0
     const wx = 300 + i * (260 / wallCount);
     ctx.fillStyle = '#1e242b';
     ctx.fillRect(wx, 174, 24, 184);
-    ctx.fillStyle = '#59626b';
+    ctx.fillStyle = '#434b54';
     ctx.font = '15px Pretendard, sans-serif';
     ctx.fillText(`벽 ${i + 1}`, wx - 4, 206);
   }
@@ -201,12 +208,18 @@ export function renderBlueprintCardPng(sim, periodText = '2026-10-25 ~ 2027-01-0
   ctx.fillStyle = '#1e242b';
   ctx.font = '20px Pretendard, sans-serif';
   ctx.fillText(sim.verdict.reason.slice(0, 56), 56, 486);
-  if (sim.verdict.reason.length > 56) {
-    ctx.fillText(sim.verdict.reason.slice(56, 112), 56, 514);
+  if (audit && audit.mentions > 0) {
+    const omitLine = !sim.spec.has6GHz && sim.spec.wifiGen === 7
+      ? `AI 10주 언급 ${audit.mentions}건 중 6GHz 미지원 미고지 ${audit.no6GHzOmitted}건 (${audit.no6GHzOmittedPct}%)`
+      : `AI 10주 언급 ${audit.mentions}건 중 콘크리트 벽 미언급 ${audit.wallSilent}건 (${audit.wallSilentPct}%)`;
+    ctx.fillStyle = '#434b54';
+    ctx.fillText(omitLine, 56, 518);
+  } else if (sim.verdict.reason.length > 56) {
+    ctx.fillText(sim.verdict.reason.slice(56, 112), 56, 518);
   }
 
   // Footer
-  ctx.fillStyle = '#59626b';
+  ctx.fillStyle = '#434b54';
   ctx.font = '17px Pretendard, sans-serif';
   ctx.fillText(`출처: GenRank.com · 측정 기간 ${periodText} · ITU-R P.2040-3 벽 감쇠 모델`, 56, 562);
 

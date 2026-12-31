@@ -77,6 +77,10 @@ try {
 
     const m = await page.evaluate(() => {
       const overflow = Math.max(0, document.documentElement.scrollWidth - window.innerWidth);
+      const tableWraps = Array.from(document.querySelectorAll('.router-table-wrap'));
+      const maxInnerOverflow = tableWraps.length
+        ? Math.max(...tableWraps.map(w => Math.max(0, w.scrollWidth - w.clientWidth)))
+        : 0;
       const h1 = document.querySelector('h1');
       const cta = document.getElementById('btn-wall-demo');
       const btns = Array.from(document.querySelectorAll('button, .preset-link')).filter(el => el.offsetParent !== null);
@@ -85,6 +89,7 @@ try {
       const h1Rect = h1 ? h1.getBoundingClientRect() : null;
       return {
         overflow,
+        maxInnerOverflow,
         scrollWidth: document.documentElement.scrollWidth,
         innerWidth: window.innerWidth,
         h1Top: h1Rect ? Math.round(h1Rect.top) : -1,
@@ -95,6 +100,7 @@ try {
     });
 
     if (m.overflow > 0 || m.minBtnH < 44) failed = true;
+    if (vp.width <= 430 && m.maxInnerOverflow > 0) failed = true;
     if (vp.width === 390 && !m.ctaInFold) failed = true;
 
     rows.push({ ...vp, ...m });
@@ -102,20 +108,22 @@ try {
     if (vp.width === 390 && vp.height === 844) {
       await page.screenshot({ path: join(SHOTS, 'mobile-home.png'), fullPage: false });
       await page.click('#btn-wall-demo');
-      await page.waitForTimeout(350);
+      await page.waitForTimeout(1450);
       const logVisible = await page.isVisible('#demo-log');
       if (!logVisible) failed = true;
       await page.evaluate(() => { const t = document.getElementById('toast'); if (t) t.hidden = true; });
       await page.screenshot({ path: join(SHOTS, 'mobile-wall-drop.png'), fullPage: false });
 
       await page.click('#btn-walk-sample');
+      await page.click('#btn-return-demo');
       await page.waitForTimeout(250);
       await page.evaluate(() => {
-        document.getElementById('walk')?.scrollIntoView({ behavior: 'instant', block: 'start' });
+        document.getElementById('walk-result')?.scrollIntoView({ behavior: 'instant', block: 'start' });
+        window.scrollBy({ top: -64, behavior: 'instant' });
         const t = document.getElementById('toast');
         if (t) t.hidden = true;
       });
-      await page.waitForTimeout(200);
+      await page.waitForTimeout(250);
       await page.screenshot({ path: join(SHOTS, 'mobile-measure.png'), fullPage: false });
     }
 
@@ -143,9 +151,9 @@ try {
     '',
     '자동 검증 스크립트(`scripts/phone-check.mjs`)로 6개 뷰포트의 가로 넘침, 최소 터치 영역, 첫 화면 주요 단추 노출, `?state=` 오류·빈 결과·지연 배너를 실측했습니다.',
     '',
-    '| 뷰포트 | 가로 넘침 | `scrollWidth / innerWidth` | `H1` 상단 | 주 버튼 하단 | 첫 화면 안 | 최소 버튼 높이 |',
-    '| :--- | :---: | :---: | :---: | :---: | :---: | :---: |',
-    ...rows.map(r => `| ${r.name} | ${r.overflow}px | ${r.scrollWidth} / ${r.innerWidth} | ${r.h1Top}px | ${r.ctaBottom}px | ${r.ctaInFold ? 'O' : '-'} | ${r.minBtnH}px |`),
+    '| 뷰포트 | 가로 넘침 | 표 내부 넘침 | `scrollWidth / innerWidth` | `H1` 상단 | 주 버튼 하단 | 첫 화면 안 | 최소 버튼 높이 |',
+    '| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |',
+    ...rows.map(r => `| ${r.name} | ${r.overflow}px | ${r.maxInnerOverflow}px | ${r.scrollWidth} / ${r.innerWidth} | ${r.h1Top}px | ${r.ctaBottom}px | ${r.ctaInFold ? 'O' : '-'} | ${r.minBtnH}px |`),
     '',
     '## 상태 화면(`src/state.mjs`) 검증',
     '',

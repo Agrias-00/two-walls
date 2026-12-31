@@ -22,6 +22,21 @@ export function buildRouteMeta({
     ogTitle: title,
     ogDescription: description,
     ogImage: ogUrl,
+    twitterCard: 'summary_large_image',
+  };
+}
+
+export function buildJsonLd(meta, extra = {}) {
+  return {
+    '@context': 'https://schema.org',
+    '@type': extra.type || 'WebPage',
+    name: meta.title,
+    description: meta.description,
+    url: meta.canonical,
+    image: meta.ogImage,
+    inLanguage: 'ko-KR',
+    isBasedOn: 'https://www.genrank.com/ko-kr/c/products-electronics-networking',
+    ...(extra.breadcrumb ? { breadcrumb: extra.breadcrumb } : {}),
   };
 }
 
